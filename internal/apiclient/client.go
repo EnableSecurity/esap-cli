@@ -65,6 +65,12 @@ func New(cfg Config) (*Client, error) {
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: cfg.Timeout}
+	} else {
+		copy := *httpClient
+		httpClient = &copy
+	}
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 
 	return &Client{
@@ -127,7 +133,7 @@ func (c *Client) DoLimit(req *http.Request, maxBytes int64) (*Response, error) {
 		Header:     resp.Header.Clone(),
 		Body:       body,
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= http.StatusMultipleChoices {
 		return result, &APIError{StatusCode: resp.StatusCode, Body: string(body)}
 	}
 	return result, nil
@@ -142,6 +148,29 @@ func (c *Client) Request(ctx context.Context, method, path string, body io.Reade
 		req.Header.Set("Content-Type", contentType)
 	}
 	return c.Do(req)
+}
+
+func (c *Client) RequestStream(ctx context.Context, method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	req, err := c.NewRequest(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusMultipleChoices {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if readErr != nil {
+		return resp, readErr
+	}
+	return resp, &APIError{StatusCode: resp.StatusCode, Body: string(responseBody)}
 }
 
 func (c *Client) resolveURL(requestPath string) (string, error) {

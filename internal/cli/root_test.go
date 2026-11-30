@@ -3,10 +3,15 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/spf13/cobra"
 )
@@ -17,7 +22,7 @@ func TestAuthCommandExplainsMissingSettings(t *testing.T) {
 	if err == nil {
 		t.Fatal("accepted missing authentication settings")
 	}
-	for _, text := range []string{"ESAP_TOKEN", "ESAP_MEMBER", "ESAP_PROJECT", "Authentication setup:"} {
+	for _, text := range []string{"ESAP_TOKEN", "ESAP_MEMBER", "ESAP_PROJECT", "Authentication setup (Bash/Zsh):", "PowerShell (current session):", "$env:ESAP_TOKEN"} {
 		if !strings.Contains(err.Error(), text) {
 			t.Fatalf("authentication error does not contain %q: %s", text, err)
 		}
@@ -31,10 +36,14 @@ func TestAuthCommandTriesConfiguredCredentials(t *testing.T) {
 				if request.URL.Path != "/ap/api/member/project" || request.Header.Get("Authorization") != "Bearer token" {
 					t.Fatalf("unexpected request: %s %#v", request.URL.Path, request.Header)
 				}
+				body := `{}`
+				if status == http.StatusOK {
+					body = `{"id":"project-id","project_name":"Voice"}`
+				}
 				return &http.Response{
 					StatusCode: status,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Body:       io.NopCloser(strings.NewReader(body)),
 				}, nil
 			})}
 			cfg := &config{baseURL: "https://example.test", token: "token", member: "member", project: "project", httpClient: client}
@@ -47,10 +56,25 @@ func TestAuthCommandTriesConfiguredCredentials(t *testing.T) {
 				if err != nil || !strings.Contains(output.String(), "Authentication is valid") {
 					t.Fatalf("successful check: output=%q err=%v", output.String(), err)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "Authentication setup:") {
+			} else if err == nil || !strings.Contains(err.Error(), "Authentication setup (Bash/Zsh):") {
 				t.Fatalf("failed check did not show setup instructions: %v", err)
 			}
 		})
+	}
+}
+
+func TestAuthCommandRejectsUnexpectedProjectResponse(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`<html>login</html>`)),
+		}, nil
+	})}
+	cfg := &config{baseURL: "https://example.test", token: "token", member: "member", project: "project", httpClient: client}
+	command := authCommand(cfg)
+	if err := command.Execute(); err == nil {
+		t.Fatal("accepted a non-project response")
 	}
 }
 
@@ -75,6 +99,28 @@ func TestProjectPathFromConfigTrimsAndEscapesScope(t *testing.T) {
 	}
 }
 
+func TestWebsocketURLTrimsAndEscapesScopeOnce(t *testing.T) {
+	base, err := url.Parse("https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := map[string]struct {
+		member  string
+		project string
+		want    string
+	}{
+		"spaces":  {"member one", "project two", "wss://example.test/ap/api/member%20one/project%20two/ws?s=token"},
+		"padding": {" member ", " project/two ", "wss://example.test/ap/api/member/project%2Ftwo/ws?s=token"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got := websocketURL(base, test.member, test.project, "token"); got != test.want {
+				t.Fatalf("URL mismatch: got %q want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestMessageRunningDetectsFalsePing(t *testing.T) {
 	running, ok := messageRunning([]byte(`{"a":1,"running":false}`))
 	if !ok {
@@ -82,6 +128,15 @@ func TestMessageRunningDetectsFalsePing(t *testing.T) {
 	}
 	if running {
 		t.Fatal("expected running to be false")
+	}
+}
+
+func TestParamParsersRejectNullJSON(t *testing.T) {
+	if _, err := parseStringParams([]string{"target=192.0.2.1"}, "null"); err == nil {
+		t.Fatal("module parameters accepted null JSON")
+	}
+	if _, err := parseAnyParams([]string{"target=192.0.2.1"}, "null"); err == nil {
+		t.Fatal("schedule parameters accepted null JSON")
 	}
 }
 
@@ -114,6 +169,30 @@ func TestCanonicalCommandsUseCanonicalAPIPaths(t *testing.T) {
 				t.Fatalf("path mismatch: got %q want %q", req.Path, test.wantPath)
 			}
 		})
+	}
+}
+
+func TestFailedRunDownloadPreservesExistingFile(t *testing.T) {
+	destination := filepath.Join(t.TempDir(), "results.pcap")
+	if err := os.WriteFile(destination, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		body := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errors.New("download failed")))
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(body)}, nil
+	})}
+	cfg := &config{baseURL: "http://example.test", member: "member", project: "project", httpClient: client}
+	command := runDownloadCommand(cfg)
+	command.SetArgs([]string{"module-one", "run-one", "results.pcap", "--file", destination})
+	if err := command.Execute(); err == nil {
+		t.Fatal("download unexpectedly succeeded")
+	}
+	contents, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(contents) != "original" {
+		t.Fatalf("existing file was replaced with %q", contents)
 	}
 }
 

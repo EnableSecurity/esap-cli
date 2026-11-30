@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	maxSkillArchive  = 4 * 1024 * 1024
-	maxSkillFiles    = 200
-	maxSkillFile     = 512 * 1024
-	maxSkillExpanded = 2 * 1024 * 1024
+	maxSkillArchive      = 4 * 1024 * 1024
+	maxSkillFiles        = 200
+	maxSkillFile         = 512 * 1024
+	maxSkillExpanded     = 2 * 1024 * 1024
+	skillOwnershipMarker = ".esap-managed"
 )
 
 var skillSlug = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
@@ -78,7 +79,7 @@ func skillRoots(target string) ([]string, error) {
 
 func setupAgentSkill(cmd *cobra.Command, cfg *config, roots []string) error {
 	if strings.TrimSpace(cfg.token) == "" {
-		return errors.New("project API token is required; set --token or ESAP_TOKEN")
+		return errors.New("project API token is required; set ESAP_TOKEN")
 	}
 	basePath, err := projectPathFromConfig(cfg)
 	if err != nil {
@@ -207,6 +208,25 @@ func readInstalledSkill(destination, expectedName string) (*skillBundle, bool, e
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, false, fmt.Errorf("refusing to replace unmanaged path %s", destination)
 	}
+	unmanaged := fmt.Errorf("refusing to replace unmanaged Agent Skill %s", destination)
+	markerPath := filepath.Join(destination, skillOwnershipMarker)
+	markerInfo, err := os.Lstat(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, unmanaged
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !markerInfo.Mode().IsRegular() || markerInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, false, unmanaged
+	}
+	marker, err := os.ReadFile(markerPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if string(marker) != skillOwnership(expectedName) {
+		return nil, false, unmanaged
+	}
 	files := make(map[string][]byte)
 	total := int64(0)
 	err = filepath.WalkDir(destination, func(filePath string, entry fs.DirEntry, walkErr error) error {
@@ -221,7 +241,7 @@ func readInstalledSkill(destination, expectedName string) (*skillBundle, bool, e
 			return err
 		}
 		relative = filepath.ToSlash(relative)
-		if entry.IsDir() {
+		if entry.IsDir() || relative == skillOwnershipMarker {
 			return nil
 		}
 		info, err := entry.Info()
@@ -267,6 +287,9 @@ func installSkillBundle(roots []string, bundle *skillBundle) ([]string, error) {
 		plan := &skillInstall{destination: destination, stage: stage, existed: exists}
 		plans = append(plans, plan)
 		if err := writeSkillFiles(stage, bundle.files); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(stage, skillOwnershipMarker), []byte(skillOwnership(bundle.name)), 0o600); err != nil {
 			return nil, err
 		}
 	}
@@ -344,6 +367,10 @@ func cleanupSkillPlans(plans []*skillInstall) {
 	}
 }
 
+func skillOwnership(name string) string {
+	return "managed by esap-cli\n" + name + "\n"
+}
+
 func validSkillPath(name string) bool {
 	return name != "" && !strings.Contains(name, "\\") && !strings.ContainsRune(name, 0) && !path.IsAbs(name) && path.Clean(name) == name && name != ".." && !strings.HasPrefix(name, "../")
 }
@@ -353,12 +380,15 @@ func skillFrontmatterName(data []byte) string {
 	if len(lines) == 0 || lines[0] != "---" {
 		return ""
 	}
+	name := ""
+	found := false
 	for _, line := range lines[1:] {
 		if line == "---" {
-			break
+			return name
 		}
-		if strings.HasPrefix(line, "name:") {
-			return strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "name:")), `"'`)
+		if !found && strings.HasPrefix(line, "name:") {
+			name = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "name:")), `"'`)
+			found = true
 		}
 	}
 	return ""

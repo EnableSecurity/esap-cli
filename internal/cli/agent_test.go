@@ -57,12 +57,13 @@ func TestParseSkillArchiveValidatesNameAndScope(t *testing.T) {
 func TestParseSkillArchiveRejectsUnsafeEntries(t *testing.T) {
 	valid := skillArchiveFixture(t, "acme", "voice", "safe")
 	tests := map[string][]byte{
-		"traversal":      rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/../outside": {data: []byte("bad")}}),
-		"absolute":       rawSkillArchive(t, map[string]zipEntry{"/outside": {data: []byte("bad")}}),
-		"multiple roots": appendZipEntry(t, valid, "other/file", []byte("bad")),
-		"symlink":        rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/link": {data: []byte("SKILL.md"), mode: os.ModeSymlink | 0o777}}),
-		"oversized":      rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/large": {data: make([]byte, maxSkillFile+1)}}),
-		"missing skill":  rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/note.txt": {data: []byte("bad")}}),
+		"traversal":            rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/../outside": {data: []byte("bad")}}),
+		"absolute":             rawSkillArchive(t, map[string]zipEntry{"/outside": {data: []byte("bad")}}),
+		"multiple roots":       appendZipEntry(t, valid, "other/file", []byte("bad")),
+		"symlink":              rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/link": {data: []byte("SKILL.md"), mode: os.ModeSymlink | 0o777}}),
+		"oversized":            rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/large": {data: make([]byte, maxSkillFile+1)}}),
+		"missing skill":        rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/note.txt": {data: []byte("bad")}}),
+		"unclosed frontmatter": rawSkillArchive(t, map[string]zipEntry{"esap-acme-voice/SKILL.md": {data: []byte("---\nname: esap-acme-voice\n")}}),
 	}
 	for name, archive := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -79,6 +80,10 @@ func TestInstallSkillBundleReinstallsManagedSkillAndRefusesUnmanagedPath(t *test
 	installed, err := installSkillBundle([]string{root}, bundleOne)
 	if err != nil || len(installed) != 1 {
 		t.Fatalf("initial install: paths=%v err=%v", installed, err)
+	}
+	marker, err := os.ReadFile(filepath.Join(installed[0], skillOwnershipMarker))
+	if err != nil || string(marker) != skillOwnership(bundleOne.name) {
+		t.Fatalf("ownership marker: content=%q err=%v", marker, err)
 	}
 
 	bundleTwo, _ := parseSkillArchive(skillArchiveFixture(t, "acme", "voice", "version two"), "acme", "voice")
@@ -101,6 +106,9 @@ func TestInstallSkillBundleReinstallsManagedSkillAndRefusesUnmanagedPath(t *test
 	unmanagedRoot := t.TempDir()
 	unmanaged := filepath.Join(unmanagedRoot, bundleTwo.name)
 	if err := os.Mkdir(unmanaged, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unmanaged, "SKILL.md"), bundleTwo.files["SKILL.md"], 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(unmanaged, "note.txt"), []byte("mine"), 0o600); err != nil {

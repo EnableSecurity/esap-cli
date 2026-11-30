@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -31,15 +31,23 @@ type config struct {
 	httpClient *http.Client
 }
 
-const authSetupInstructions = `Authentication setup:
-  export ESAP_TOKEN="esap_your_token"
-  export ESAP_MEMBER="MEMBER"
-  export ESAP_PROJECT="PROJECT"
+const authSetupInstructions = `Authentication setup (Bash/Zsh):
+  Create a local .env file containing:
+    export ESAP_TOKEN="esap_your_token"
+    export ESAP_MEMBER="MEMBER"
+    export ESAP_PROJECT="PROJECT"
+  Then run: chmod 600 .env && source ./.env
+
+PowerShell (current session):
+  $env:ESAP_TOKEN="esap_your_token"
+  $env:ESAP_MEMBER="MEMBER"
+  $env:ESAP_PROJECT="PROJECT"
 
 The API URL defaults to https://www.attackplatform.io. Override it with ESAP_BASE_URL when needed.
-Credentials can also be passed with --token, --member, and --project.`
+Only source .env files you trust; for automation, supply ESAP_TOKEN from a secret manager.
+Member and project can also be passed with --member and --project.`
 
-func Execute(version string) error {
+func Execute(version string, info *debug.BuildInfo) error {
 	cfg := config{
 		baseURL: env("ESAP_BASE_URL", apiclient.DefaultBaseURL),
 		token:   os.Getenv("ESAP_TOKEN"),
@@ -57,7 +65,7 @@ func Execute(version string) error {
 	}
 
 	root.PersistentFlags().StringVar(&cfg.baseURL, "base-url", cfg.baseURL, "Enable Security Attack Platform base URL")
-	root.PersistentFlags().StringVar(&cfg.token, "token", cfg.token, "project API bearer token")
+	root.PersistentFlags().StringVar(&cfg.token, "token", cfg.token, "project API bearer token (may appear in shell history and process listings; prefer ESAP_TOKEN)")
 	root.PersistentFlags().Lookup("token").DefValue = ""
 	root.PersistentFlags().StringVar(&cfg.member, "member", cfg.member, "project member scope")
 	root.PersistentFlags().StringVar(&cfg.project, "project", cfg.project, "project scope")
@@ -66,6 +74,7 @@ func Execute(version string) error {
 
 	root.AddCommand(
 		aboutCommand(version),
+		updateCommand(&cfg, installedRevision(version, info)),
 		authCommand(&cfg),
 		versionCommand(&cfg),
 		projectsCommand(&cfg),
@@ -120,8 +129,16 @@ func authCommand(cfg *config) *cobra.Command {
 				return authSetupError(err)
 			}
 			member, project := strings.TrimSpace(cfg.member), strings.TrimSpace(cfg.project)
-			if _, err := client.Request(cmd.Context(), http.MethodGet, projectPath(member, project), nil, ""); err != nil {
+			response, err := client.Request(cmd.Context(), http.MethodGet, projectPath(member, project), nil, "")
+			if err != nil {
 				return authSetupError(err)
+			}
+			var details struct {
+				ID          string `json:"id"`
+				ProjectName string `json:"project_name"`
+			}
+			if err := json.Unmarshal(response.Body, &details); err != nil || details.ID == "" || details.ProjectName == "" {
+				return authSetupError(fmt.Errorf("unexpected project response"))
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Authentication is valid for %s/%s.\n", member, project)
 			return err
@@ -413,18 +430,32 @@ func runDownloadCommand(cfg *config) *cobra.Command {
 				return err
 			}
 			path := basePath + "/modules/" + url.PathEscape(args[0]) + "/runs/" + url.PathEscape(args[1]) + "/download/" + escapePath(args[2])
-			resp, err := client.Request(cmd.Context(), http.MethodGet, path, nil, "")
+			resp, err := client.RequestStream(cmd.Context(), http.MethodGet, path, nil, "")
 			if err != nil {
 				return err
 			}
+			defer resp.Body.Close()
 			if outputPath == "" || outputPath == "-" {
-				_, err = cmd.OutOrStdout().Write(resp.Body)
+				_, err = io.Copy(cmd.OutOrStdout(), resp.Body)
 				return err
 			}
-			if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil && filepath.Dir(outputPath) != "." {
+			dir := filepath.Dir(outputPath)
+			if err := os.MkdirAll(dir, 0755); err != nil && dir != "." {
 				return err
 			}
-			return os.WriteFile(outputPath, resp.Body, 0600)
+			temp, err := os.CreateTemp(dir, "."+filepath.Base(outputPath)+".*")
+			if err != nil {
+				return err
+			}
+			defer temp.Close()
+			defer os.Remove(temp.Name())
+			if _, err := io.Copy(temp, resp.Body); err != nil {
+				return err
+			}
+			if err := temp.Close(); err != nil {
+				return err
+			}
+			return os.Rename(temp.Name(), outputPath)
 		},
 	}
 	cmd.Flags().StringVarP(&outputPath, "file", "f", "", "write download to this file instead of stdout")
@@ -648,6 +679,9 @@ func parseStringParams(values []string, rawJSON string) (map[string]string, erro
 		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
 			return nil, fmt.Errorf("parse --params-json: %w", err)
 		}
+		if parsed == nil {
+			return nil, fmt.Errorf("--params-json must be a JSON object")
+		}
 	}
 	for _, value := range values {
 		key, val, ok := strings.Cut(value, "=")
@@ -664,6 +698,9 @@ func parseAnyParams(values []string, rawJSON string) (map[string]any, error) {
 	if rawJSON != "" {
 		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
 			return nil, fmt.Errorf("parse --params-json: %w", err)
+		}
+		if parsed == nil {
+			return nil, fmt.Errorf("--params-json must be a JSON object")
 		}
 	}
 	for _, value := range values {
@@ -704,7 +741,10 @@ func websocketURL(base *url.URL, member, project, token string) string {
 	} else {
 		u.Scheme = "ws"
 	}
-	u.Path = projectPath(member, project) + "/ws"
+	member = strings.TrimSpace(member)
+	project = strings.TrimSpace(project)
+	u.Path = "/ap/api/" + member + "/" + project + "/ws"
+	u.RawPath = projectPath(member, project) + "/ws"
 	u.RawQuery = url.Values{"s": []string{token}}.Encode()
 	return u.String()
 }
@@ -745,8 +785,4 @@ func env(name, fallback string) string {
 		return value
 	}
 	return fallback
-}
-
-func ContextWithTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(parent, timeout)
 }
